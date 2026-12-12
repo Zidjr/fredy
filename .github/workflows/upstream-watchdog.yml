@@ -1,0 +1,198 @@
+name: Upstream Compatibility Watchdog
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    name: Dry-run rebase onto orangecoding/fredy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout fork with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream master and attempt dry-run rebase
+        id: rebase
+        run: |
+          git fetch https://github.com/orangecoding/fredy.git master:refs/remotes/upstream/master
+          MERGE_BASE=$(git merge-base HEAD upstream/master)
+          AHEAD=$(git rev-list --count "$MERGE_BASE..upstream/master")
+          UPSTREAM_SHA=$(git rev-parse --short upstream/master)
+          UPSTREAM_VERSION=$(git show upstream/master:package.json | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).version);")
+
+          echo "ahead=$AHEAD" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=$UPSTREAM_VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "status=up_to_date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git rebase upstream/master > /tmp/rebase.log 2>&1; then
+            echo "status=rebased" >> "$GITHUB_OUTPUT"
+          else
+            CONFLICTS=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            echo "conflicts=$CONFLICTS" >> "$GITHUB_OUTPUT"
+            cat /tmp/rebase.log
+            git rebase --abort || true
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.rebase.outputs.status == 'rebased'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: yarn
+
+      - name: Run format, lint, and offline tests on rebased tree
+        if: steps.rebase.outputs.status == 'rebased'
+        id: checks
+        run: |
+          set +e
+          {
+            yarn install --frozen-lockfile &&
+            yarn format:check &&
+            yarn lint &&
+            yarn test:offline
+          } > /tmp/checks.log 2>&1
+          EXIT_CODE=$?
+          cat /tmp/checks.log
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "result=compatible" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=test_failed" >> "$GITHUB_OUTPUT"
+            TAIL=$(tail -n 60 /tmp/checks.log)
+            {
+              echo "log_tail<<EOF"
+              echo "$TAIL"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update pinned Upstream Compatibility Watchdog issue
+        uses: actions/github-script@v9
+        env:
+          WATCHDOG_STATUS: ${{ steps.rebase.outputs.status }}
+          CHECK_RESULT: ${{ steps.checks.outputs.result }}
+          AHEAD_COUNT: ${{ steps.rebase.outputs.ahead }}
+          UPSTREAM_SHA: ${{ steps.rebase.outputs.upstream_sha }}
+          UPSTREAM_VERSION: ${{ steps.rebase.outputs.upstream_version }}
+          CONFLICTS: ${{ steps.rebase.outputs.conflicts }}
+          LOG_TAIL: ${{ steps.checks.outputs.log_tail }}
+        with:
+          script: |
+            const TITLE = 'Upstream Compatibility Watchdog';
+            const status = process.env.WATCHDOG_STATUS || '';
+            const checkResult = process.env.CHECK_RESULT || '';
+            const ahead = process.env.AHEAD_COUNT || '0';
+            const upstreamSha = process.env.UPSTREAM_SHA || '';
+            const upstreamVersion = process.env.UPSTREAM_VERSION || '';
+            const conflicts = process.env.CONFLICTS || '';
+            const logTail = process.env.LOG_TAIL || '';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const { data: openIssues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 50,
+            });
+            const existing = openIssues.find((issue) => issue.title === TITLE);
+
+            if (status === 'up_to_date') {
+              core.info(`Fork is up to date with upstream (${upstreamSha}, v${upstreamVersion}).`);
+              if (existing) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  body: `Synced and up to date with \`orangecoding/fredy:master\` (\`${upstreamSha}\`, v\`${upstreamVersion}\`). Closing this notice. ([Workflow run](${runUrl}))`,
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  state: 'closed',
+                });
+              }
+              return;
+            }
+
+            let body;
+            if (status === 'conflict') {
+              body = [
+                `## ⚠️ Upstream Compatibility Watchdog: Rebase Conflict`,
+                ``,
+                `- **Upstream:** \`orangecoding/fredy@master\` (\`${upstreamSha}\`, v\`${upstreamVersion}\`)`,
+                `- **Commits ahead of fork base:** ${ahead}`,
+                `- **Conflicting files:** \`${conflicts || 'see workflow log'}\``,
+                `- **Workflow run:** ${runUrl}`,
+                ``,
+                `Your production image (\`ghcr.io/zidjr/fredy:custom\`) was **not** modified. Review the conflict locally with \`./scripts/sync-fork.sh\` before deploying.`,
+              ].join('\n');
+            } else if (checkResult === 'compatible') {
+              body = [
+                `## ✅ Upstream Compatibility Watchdog: Clean Update Available`,
+                ``,
+                `- **Upstream:** \`orangecoding/fredy@master\` (\`${upstreamSha}\`, v\`${upstreamVersion}\`)`,
+                `- **Commits ahead of fork base:** ${ahead}`,
+                `- **Dry-run rebase + format + lint + offline tests:** **PASSED**`,
+                `- **Workflow run:** ${runUrl}`,
+                ``,
+                `To update your fork and Oracle VM:`,
+                '```bash',
+                './scripts/sync-fork.sh',
+                '# Wait for custom-release CI to turn green, then:',
+                './scripts/deploy-vm.sh',
+                '```',
+              ].join('\n');
+            } else {
+              body = [
+                `## ⚠️ Upstream Compatibility Watchdog: Tests/Lint Failed After Rebase`,
+                ``,
+                `- **Upstream:** \`orangecoding/fredy@master\` (\`${upstreamSha}\`, v\`${upstreamVersion}\`)`,
+                `- **Commits ahead of fork base:** ${ahead}`,
+                `- **Workflow run:** ${runUrl}`,
+                ``,
+                `The git rebase succeeded, but \`format:check\`, \`lint\`, or \`test:offline\` failed against the new upstream code. Your production image was **not** updated.`,
+                ``,
+                '<details><summary>Last 60 lines of output</summary>',
+                '',
+                '```text',
+                logTail || 'See workflow log.',
+                '```',
+                '',
+                '</details>',
+              ].join('\n');
+            }
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: TITLE,
+                body,
+              });
+            }
