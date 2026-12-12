@@ -59,4 +59,12 @@ describe('place categories', () => {
       { leisure: 'sports_hall', sport: 'swimming' },
     ]);
   });
+
+  it('looks for mosques by worship+religion and by dedicated mosque buildings', () => {
+    expect(isPlaceCategory('mosque')).toBe(true);
+    expect(PLACE_CATEGORIES.mosque.tags).toEqual([
+      { amenity: 'place_of_worship', religion: 'muslim' },
+      { building: 'mosque' },
+    ]);
+  });
 });

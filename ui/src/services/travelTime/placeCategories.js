@@ -31,6 +31,7 @@ export const PLACE_CATEGORIES = Object.freeze([
   { id: 'postOffice', icon: '📮' },
   { id: 'busStop', icon: '🚏' },
   { id: 'trainStation', icon: '🚉' },
+  { id: 'mosque', icon: '🕌' },
 ]);
 
 /**

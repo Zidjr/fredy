@@ -1516,6 +1516,7 @@
   "travelTime.placeCategory.postOffice": "Ufficio postale",
   "travelTime.placeCategory.busStop": "Fermata dell'autobus",
   "travelTime.placeCategory.trainStation": "Stazione ferroviaria",
+  "travelTime.placeCategory.mosque": "Moschea",
   "travelTime.byMode.transit": "con i mezzi pubblici",
   "travelTime.byMode.car": "in auto",
   "travelTime.byMode.bike": "in bici",
